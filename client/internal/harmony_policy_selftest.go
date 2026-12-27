@@ -21,8 +21,7 @@ type harmonyInitialMapRecorder struct {
 }
 
 func (r *harmonyInitialMapRecorder) OnNetworkChanged(routes string) { r.routes = routes }
-func (r *harmonyInitialMapRecorder) SetInterfaceIP(string)          {}
-func (r *harmonyInitialMapRecorder) SetInterfaceIPv6(string)        {}
+func (r *harmonyInitialMapRecorder) SetInterfaceIP(string, string)  {}
 func (r *harmonyInitialMapRecorder) ApplyDns(raw string)            { r.dnsRaw = raw }
 
 func harmonyInitialMapPreparationSelfTest() error {
@@ -76,11 +75,10 @@ func harmonyInitialMapPreparationSelfTest() error {
 
 type harmonyPolicyAdapter struct{}
 
-func (harmonyPolicyAdapter) IFaces() (string, error) { return "", nil }
-func (harmonyPolicyAdapter) OnNetworkChanged(string) {}
-func (harmonyPolicyAdapter) SetInterfaceIP(string)   {}
-func (harmonyPolicyAdapter) SetInterfaceIPv6(string) {}
-func (harmonyPolicyAdapter) ApplyDns(string)         {}
+func (harmonyPolicyAdapter) IFaces() (string, error)       { return "", nil }
+func (harmonyPolicyAdapter) OnNetworkChanged(string)       {}
+func (harmonyPolicyAdapter) SetInterfaceIP(string, string) {}
+func (harmonyPolicyAdapter) ApplyDns(string)               {}
 
 // HarmonyPolicySelfTest validates fail-closed entry policy without starting
 // management login, the engine, or a system VPN.

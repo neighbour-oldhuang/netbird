@@ -13,7 +13,6 @@ type eventKind int
 const (
 	eventRoutes eventKind = iota
 	eventIfaceIP
-	eventIfaceIPv6
 	eventDNS
 	eventMTU
 	eventDNSAddress
@@ -27,6 +26,7 @@ var (
 type event struct {
 	kind       eventKind
 	payload    string
+	ipv6       string
 	intPayload int
 }
 
@@ -57,12 +57,8 @@ func (n *Notifier) OnNetworkChanged(routes string) {
 	n.enqueue(event{kind: eventRoutes, payload: routes})
 }
 
-func (n *Notifier) SetInterfaceIP(ip string) {
-	n.enqueue(event{kind: eventIfaceIP, payload: ip})
-}
-
-func (n *Notifier) SetInterfaceIPv6(ip string) {
-	n.enqueue(event{kind: eventIfaceIPv6, payload: ip})
+func (n *Notifier) SetInterfaceIP(ip string, ipv6 string) {
+	n.enqueue(event{kind: eventIfaceIP, payload: ip, ipv6: ipv6})
 }
 
 func (n *Notifier) ApplyDns(config string) {
@@ -120,11 +116,7 @@ func (n *Notifier) deliverLoop() {
 			}
 		case eventIfaceIP:
 			if l != nil {
-				l.SetInterfaceIP(ev.payload)
-			}
-		case eventIfaceIPv6:
-			if l != nil {
-				l.SetInterfaceIPv6(ev.payload)
+				l.SetInterfaceIP(ev.payload, ev.ipv6)
 			}
 		case eventDNS:
 			if dm != nil {

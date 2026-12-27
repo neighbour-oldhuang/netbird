@@ -107,7 +107,7 @@ func (c *harmonyCore) startSSOLogin(deviceName, osVersion, configPath, managemen
 	// own client, for example) needs: nothing has to be redirected back into this
 	// process. The PKCE flow is only usable when the browser can reach the loopback
 	// address this process listens on.
-	flow, err := authClient.GetOAuthFlow(authCtx, preferDeviceCode, "")
+	flow, err := authClient.GetOAuthFlow(authCtx, preferDeviceCode, false, "")
 	if err != nil {
 		cancel()
 		_ = authClient.Close()

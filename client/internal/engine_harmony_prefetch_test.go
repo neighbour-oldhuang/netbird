@@ -32,8 +32,7 @@ func (r *initialMapPlatformRecorder) OnNetworkChanged(routes string) {
 	defer r.mu.Unlock()
 	r.routes = append(r.routes, routes)
 }
-func (r *initialMapPlatformRecorder) SetInterfaceIP(string)   {}
-func (r *initialMapPlatformRecorder) SetInterfaceIPv6(string) {}
+func (r *initialMapPlatformRecorder) SetInterfaceIP(string, string) {}
 func (r *initialMapPlatformRecorder) ApplyDns(raw string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -105,7 +104,7 @@ func TestPrepareInitialNetworkMapPublishesRoutesAndDNSWithoutApplying(t *testing
 func TestPrefetchInitialNetworkMapUsesOneStreamAndDefersReplay(t *testing.T) {
 	recorder := &initialMapPlatformRecorder{}
 	streamExited := make(chan struct{})
-	client := &mgm.MockClient{SyncFunc: func(ctx context.Context, _ *system.Info, handler func(*mgmProto.SyncResponse) error) error {
+	client := &mgm.MockClient{SyncFunc: func(ctx context.Context, _ func(context.Context) *system.Info, handler func(*mgmProto.SyncResponse) error) error {
 		defer close(streamExited)
 		require.NoError(t, handler(&mgmProto.SyncResponse{NetbirdConfig: &mgmProto.NetbirdConfig{}}))
 		return handler(&mgmProto.SyncResponse{NetworkMap: initialMapFixture()})
@@ -135,7 +134,7 @@ func TestPrefetchInitialNetworkMapUsesOneStreamAndDefersReplay(t *testing.T) {
 
 func TestPrefetchInitialNetworkMapTimeoutCancelsStream(t *testing.T) {
 	recorder := &initialMapPlatformRecorder{}
-	client := &mgm.MockClient{SyncFunc: func(ctx context.Context, _ *system.Info, _ func(*mgmProto.SyncResponse) error) error {
+	client := &mgm.MockClient{SyncFunc: func(ctx context.Context, _ func(context.Context) *system.Info, _ func(*mgmProto.SyncResponse) error) error {
 		<-ctx.Done()
 		return ctx.Err()
 	}}

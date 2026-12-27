@@ -192,12 +192,11 @@ func (a *harmonyPlatformAdapter) OnNetworkChanged(routes string) {
 	a.markConfigChangedLocked(time.Now())
 }
 
-func (a *harmonyPlatformAdapter) SetInterfaceIP(ip string) {
+// SetInterfaceIP records both overlay addresses in CIDR form. An empty ipv6
+// means the peer has no IPv6 overlay address and clears any previous one.
+func (a *harmonyPlatformAdapter) SetInterfaceIP(ip string, ipv6 string) {
 	a.setInterfaceAddress(false, ip)
-}
-
-func (a *harmonyPlatformAdapter) SetInterfaceIPv6(ip string) {
-	a.setInterfaceAddress(true, ip)
+	a.setInterfaceAddress(true, ipv6)
 }
 
 func (a *harmonyPlatformAdapter) setInterfaceAddress(ipv6 bool, value string) {
@@ -731,8 +730,7 @@ func runHarmonyPlatformAdapterSelfTest() (harmonyPlatformSnapshot, error) {
 	if err := adapter.setInterfacesJSON(`{"interfaces":[{"name":"selftest0","index":1,"mtu":1500,"up":true,"multicast":true,"addresses":["192.0.2.10/24"]}]}`); err != nil {
 		return harmonyPlatformSnapshot{}, err
 	}
-	adapter.SetInterfaceIP("100.64.0.10/16")
-	adapter.SetInterfaceIPv6("2001:db8:1::10/64")
+	adapter.SetInterfaceIP("100.64.0.10/16", "2001:db8:1::10/64")
 	adapter.SetMTU(1280)
 	adapter.OnNetworkChanged("192.168.0.0/16,10.0.0.0/8")
 	adapter.ApplyDns(`{"domains":[{"domain":"example.test","matchOnly":true}],"routeAll":false,"serverIP":"100.64.0.53","serverPort":53}`)

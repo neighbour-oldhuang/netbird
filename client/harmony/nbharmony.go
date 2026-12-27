@@ -19,10 +19,10 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/netbirdio/wireguard-go/conn"
+	"github.com/netbirdio/wireguard-go/device"
+	"github.com/netbirdio/wireguard-go/tun/netstack"
 	"golang.org/x/crypto/curve25519"
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 	"google.golang.org/grpc/status"
 
 	"github.com/netbirdio/netbird/client/harmony/fdtun"
@@ -66,7 +66,6 @@ type apiEnvelope struct {
 
 type configView struct {
 	ManagementURL        string `json:"managementUrl"`
-	AdminURL             string `json:"adminUrl"`
 	WireGuardInterface   string `json:"wireGuardInterface"`
 	WireGuardPort        int    `json:"wireGuardPort"`
 	PrivateKeyConfigured bool   `json:"privateKeyConfigured"`
@@ -222,14 +221,9 @@ func configSnapshot(cfg *profilemanager.Config) *configView {
 	if cfg.ManagementURL != nil {
 		managementURL = cfg.ManagementURL.String()
 	}
-	adminURL := ""
-	if cfg.AdminURL != nil {
-		adminURL = cfg.AdminURL.String()
-	}
 
 	return &configView{
 		ManagementURL:        managementURL,
-		AdminURL:             adminURL,
 		WireGuardInterface:   cfg.WgIface,
 		WireGuardPort:        cfg.WgPort,
 		PrivateKeyConfigured: cfg.PrivateKey != "",

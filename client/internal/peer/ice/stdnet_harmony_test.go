@@ -14,10 +14,7 @@ func (harmonyICEInterfaceDiscover) IFaces() (string, error) {
 }
 
 func TestHarmonyNewStdNetUsesExternalInterfaceDiscover(t *testing.T) {
-	network, err := newStdNet(context.Background(), harmonyICEInterfaceDiscover{}, nil)
-	if err != nil {
-		t.Fatalf("newStdNet() error = %v", err)
-	}
+	network := newStdNet(context.Background(), harmonyICEInterfaceDiscover{}, nil, nil)
 	interfaces, err := network.Interfaces()
 	if err != nil {
 		t.Fatalf("Interfaces() error = %v", err)

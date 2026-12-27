@@ -59,12 +59,8 @@ func (f *fakeListener) OnNetworkChanged(routes string) {
 	f.rec.record("routes", routes)
 }
 
-func (f *fakeListener) SetInterfaceIP(ip string) {
-	f.rec.record("ip", ip)
-}
-
-func (f *fakeListener) SetInterfaceIPv6(ip string) {
-	f.rec.record("ipv6", ip)
+func (f *fakeListener) SetInterfaceIP(ip string, ipv6 string) {
+	f.rec.record("ip", ip+"|"+ipv6)
 }
 
 func (f *fakeListener) SetMTU(mtu int) {
@@ -88,19 +84,17 @@ func TestFIFOOrder(t *testing.T) {
 	n := New(&fakeListener{rec: rec}, &fakeDNSManager{rec: rec})
 	defer n.Close()
 
-	n.SetInterfaceIP("10.0.0.1")
-	n.SetInterfaceIPv6("fd00::1")
+	n.SetInterfaceIP("10.0.0.1/16", "fd00::1/64")
 	n.SetMTU(1280)
 	n.SetDNSAddress("100.64.0.53")
 	n.ApplyDns(`{"domains":[]}`)
 	n.OnNetworkChanged("10.0.0.0/8,192.168.0.0/16")
 	n.ApplyDns(`{"domains":["example.com"]}`)
 
-	require.Eventually(t, func() bool { return rec.count() == 7 }, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool { return rec.count() == 6 }, time.Second, time.Millisecond)
 
 	expected := []call{
-		{kind: "ip", payload: "10.0.0.1"},
-		{kind: "ipv6", payload: "fd00::1"},
+		{kind: "ip", payload: "10.0.0.1/16|fd00::1/64"},
 		{kind: "mtu", payload: "1280"},
 		{kind: "dns-address", payload: "100.64.0.53"},
 		{kind: "dns", payload: `{"domains":[]}`},
@@ -125,14 +119,12 @@ func TestNoOverlappingCalls(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < perProducer; j++ {
 				payload := fmt.Sprintf("%d-%d", id, j)
-				switch j % 4 {
+				switch j % 3 {
 				case 0:
 					n.OnNetworkChanged(payload)
 				case 1:
-					n.SetInterfaceIP(payload)
+					n.SetInterfaceIP(payload, payload)
 				case 2:
-					n.SetInterfaceIPv6(payload)
-				case 3:
 					n.ApplyDns(payload)
 				}
 			}

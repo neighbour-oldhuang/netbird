@@ -1,7 +1,9 @@
 package client
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -18,11 +20,15 @@ import (
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	gproto "google.golang.org/protobuf/proto"
 
 	nbgrpc "github.com/netbirdio/netbird/client/grpc"
+	"github.com/netbirdio/netbird/client/hbwatch"
 	"github.com/netbirdio/netbird/client/netevents"
 	"github.com/netbirdio/netbird/encryption"
+	"github.com/netbirdio/netbird/shared/alignedhb"
 	"github.com/netbirdio/netbird/shared/management/client"
+	"github.com/netbirdio/netbird/shared/relay/messages"
 	"github.com/netbirdio/netbird/shared/signal/proto"
 	"github.com/netbirdio/netbird/util/wsproxy"
 )
@@ -39,6 +45,15 @@ const (
 	receiveProbeTimeout = 10 * time.Second
 	// receiveWatchdogInterval is how often the watchdog evaluates the stream.
 	receiveWatchdogInterval = 10 * time.Second
+	// defaultRegistrationTimeout bounds the wait for a new stream's registration header.
+	defaultRegistrationTimeout = 10 * time.Second
+	// defaultRegistrationProbeInterval is how often a new stream sends a
+	// self-addressed heartbeat while it waits for its registration header.
+	// Proxies such as AWS ALB withhold gRPC response headers until the first
+	// message. The heartbeat is repeated because one that reaches the server
+	// before the stream is registered is dropped, and spaced so a stream that
+	// waits out defaultRegistrationTimeout sends at most three.
+	defaultRegistrationProbeInterval = 3 * time.Second
 )
 
 type dialAddressContextKey struct{}
@@ -68,10 +83,14 @@ type ConnStateNotifier interface {
 // GrpcClient Wraps the Signal Exchange Service gRpc client
 type GrpcClient struct {
 	key        wgtypes.Key
+	publicKey  wgtypes.Key
+	sharedKeys *encryption.SharedKeyCache
 	realClient proto.SignalExchangeClient
 	signalConn *grpc.ClientConn
 	ctx        context.Context
-	stream     proto.SignalExchange_ConnectStreamClient
+	// serverURL is the address the client dialed, named to hbwatch.
+	serverURL string
+	stream    proto.SignalExchange_ConnectStreamClient
 	// connectedCh used to notify goroutines waiting for the connection to the Signal stream
 	connectedCh chan struct{}
 	mux         sync.Mutex
@@ -106,6 +125,22 @@ type GrpcClient struct {
 	// new stream feeds the same worker, and only triggers a reconnect storm.
 	receiveHandoffBlocked atomic.Bool
 	watchdogWg            sync.WaitGroup
+
+	registrationTimeout       time.Duration
+	registrationProbeInterval time.Duration
+
+	// alignedPeriod is the heartbeat period Signal confirmed on the current
+	// stream in nanoseconds, zero without an aligned answer.
+	alignedPeriod atomic.Int64
+	// tcpKeepAlive follows the TCP keepalive of the connection to the answer.
+	tcpKeepAlive nbgrpc.TCPKeepAlive
+	// alignedRequest returns the aligned heartbeat period this client asks
+	// for, ok false for none. Nil asks for none.
+	alignedRequest func() (period time.Duration, ok bool)
+
+	auth authCredentials
+	// cancelStream closes the current stream, guarded by mux.
+	cancelStream context.CancelFunc
 }
 
 // Option configures optional GrpcClient behavior.
@@ -116,30 +151,47 @@ func WithNetEvents(events *netevents.Manager) Option {
 	return func(c *GrpcClient) { c.netMgr = events }
 }
 
+// WithAuthKey sets the key that signs the proof presented with the auth token.
+func WithAuthKey(key ed25519.PrivateKey) Option {
+	return func(c *GrpcClient) { c.auth.key = key }
+}
+
 // NewClient creates a new Signal client
 func NewClient(ctx context.Context, addr string, key wgtypes.Key, tlsEnabled bool, opts ...Option) (*GrpcClient, error) {
 	// Options apply before dialing: the sweeper must wrap the first connection too.
 	c := &GrpcClient{
-		ctx:                   ctx,
-		key:                   key,
-		mux:                   sync.Mutex{},
-		status:                StreamDisconnected,
-		connStateCallbackLock: sync.RWMutex{},
+		ctx:                       ctx,
+		key:                       key,
+		publicKey:                 key.PublicKey(),
+		sharedKeys:                encryption.NewSharedKeyCache(key),
+		mux:                       sync.Mutex{},
+		status:                    StreamDisconnected,
+		connStateCallbackLock:     sync.RWMutex{},
+		registrationTimeout:       defaultRegistrationTimeout,
+		registrationProbeInterval: defaultRegistrationProbeInterval,
+		auth:                      authCredentials{hostname: signalHostname(addr)},
 	}
 	for _, opt := range opts {
 		opt(c)
 	}
 
+	c.serverURL = addr
 	var extraOpts []grpc.DialOption
+	var sweeper nbgrpc.Sweeper
 	if c.netMgr != nil {
-		extraOpts = append(extraOpts, nbgrpc.WithSweeper(c.netMgr))
+		sweeper = c.netMgr
 	}
+	extraOpts = append(extraOpts, nbgrpc.WithDialHooks(sweeper, &c.tcpKeepAlive))
+	// The debug dial override must follow the dial hooks: gRPC applies dial
+	// options in order, so the later context dialer wins.
 	if dialAddress := dialAddressFromContext(ctx); dialAddress != "" {
 		dialer := &net.Dialer{}
 		extraOpts = append(extraOpts, grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
 			return dialer.DialContext(dialCtx, "tcp", dialAddress)
 		}))
 	}
+
+	c.alignedRequest = alignedhb.ClientPeriod
 
 	var conn *grpc.ClientConn
 	operation := func() error {
@@ -151,7 +203,7 @@ func NewClient(ctx context.Context, addr string, key wgtypes.Key, tlsEnabled boo
 		return nil
 	}
 
-	err := backoff.Retry(operation, nbgrpc.Backoff(ctx))
+	err := nbgrpc.Retry(ctx, operation, nbgrpc.Backoff(ctx), nil)
 	if err != nil {
 		log.Errorf("failed to connect to the signalling server: %v", err)
 		return nil, err
@@ -165,10 +217,12 @@ func NewClient(ctx context.Context, addr string, key wgtypes.Key, tlsEnabled boo
 }
 
 func (c *GrpcClient) StreamConnected() bool {
-	return c.status == StreamConnected
+	return c.GetStatus() == StreamConnected
 }
 
 func (c *GrpcClient) GetStatus() Status {
+	c.mux.Lock()
+	defer c.mux.Unlock()
 	return c.status
 }
 
@@ -179,8 +233,33 @@ func (c *GrpcClient) Close() error {
 	}
 	c.decryptionWg.Wait()
 	c.decryptionWorker = nil
+	c.sharedKeys.Close()
 
 	return c.signalConn.Close()
+}
+
+// UpdateAuthToken sets the auth token presented on every Signal call from now on. An empty token
+// stops presenting one, as Management does when it issues no auth token. When a token appears or
+// is withdrawn the stream reconnects, since Signal records at registration whether the peer
+// authenticated: a legacy registration leaves the peer ID open to legacy callers, and an
+// authenticated one refuses the peer's own legacy calls.
+func (c *GrpcClient) UpdateAuthToken(token []byte) {
+	if !c.auth.update(token) {
+		return
+	}
+	c.mux.Lock()
+	cancel := c.cancelStream
+	c.mux.Unlock()
+	if cancel != nil {
+		log.Infof("auth token issued or withdrawn, reconnecting the Signal stream")
+		cancel()
+	}
+}
+
+func (c *GrpcClient) setCancelStream(cancel context.CancelFunc) {
+	c.mux.Lock()
+	defer c.mux.Unlock()
+	c.cancelStream = cancel
 }
 
 // SetConnStateListener set the ConnStateNotifier
@@ -248,7 +327,9 @@ func (c *GrpcClient) Receive(ctx context.Context, msgHandler func(msg *proto.Mes
 		// todo once the key rotation logic has been implemented, consider changing to some other identifier (received from management)
 		streamCtx, cancelStream := context.WithCancel(ctx)
 		defer cancelStream()
-		stream, err := c.connect(streamCtx, c.key.PublicKey().String())
+		c.setCancelStream(cancelStream)
+		defer c.setCancelStream(nil)
+		stream, err := c.connect(streamCtx, cancelStream, c.key.PublicKey().String())
 		if err != nil {
 			log.Warnf("disconnected from the Signal Exchange due to an error: %v", err)
 			return err
@@ -270,6 +351,15 @@ func (c *GrpcClient) Receive(ctx context.Context, msgHandler func(msg *proto.Mes
 			defer c.watchdogWg.Done()
 			c.watchReceiveStream(streamCtx, cancelStream)
 		}()
+
+		// A stale stream is cancelled and the retry loop reconnects.
+		unregisterStale := hbwatch.Register(hbwatch.Signal, hbwatch.Registration{
+			Kind:          hbwatch.ActionReconnect,
+			Stale:         c.staleReconnect(cancelStream),
+			Addr:          c.serverURL,
+			AlignedPeriod: c.getAlignedPeriod(),
+		})
+		defer unregisterStale()
 
 		// start receiving messages from the Signal stream (from other peers through signal)
 		err = c.receive(stream)
@@ -312,7 +402,6 @@ func (c *GrpcClient) notifyStreamDisconnected() {
 
 func (c *GrpcClient) notifyStreamConnected() {
 	c.mux.Lock()
-	defer c.mux.Unlock()
 
 	c.status = StreamConnected
 	if c.connectedCh != nil {
@@ -321,24 +410,134 @@ func (c *GrpcClient) notifyStreamConnected() {
 		c.connectedCh = nil
 	}
 
-	if c.onReconnectedListenerFn != nil {
-		c.onReconnectedListenerFn()
+	listener := c.onReconnectedListenerFn
+	c.mux.Unlock()
+
+	// Listeners can hold their own locks while unregistering from this client.
+	if listener != nil {
+		listener()
 	}
 }
 
-func (c *GrpcClient) connect(ctx context.Context, key string) (proto.SignalExchange_ConnectStreamClient, error) {
+func (c *GrpcClient) connect(ctx context.Context, cancel context.CancelFunc, key string) (proto.SignalExchange_ConnectStreamClient, error) {
 	c.stream = nil
+	c.setAlignedPeriod(0)
 
 	// add key fingerprint to the request header to be identified on the server side
 	md := metadata.New(map[string]string{proto.HeaderId: key})
+	if period, ok := c.askedPeriod(); ok {
+		md.Set(alignedhb.MetadataKey, alignedhb.MetadataValue(period))
+	}
+	authPairs, err := c.auth.metadataPairs(time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("auth credentials: %w", err)
+	}
+	for i := 0; i < len(authPairs); i += 2 {
+		md.Append(authPairs[i], authPairs[i+1])
+	}
 	metaCtx := metadata.NewOutgoingContext(ctx, md)
 	stream, err := c.realClient.ConnectStream(metaCtx, grpc.WaitForReady(true))
 	c.stream = stream
 	if err != nil {
 		return nil, err
 	}
-	// blocks
-	header, err := c.stream.Header()
+	stopProbes := c.probeUntilRegistered(ctx)
+	defer stopProbes()
+	header, err := awaitRegistration(stream, c.registrationTimeout, cancel)
+	if err != nil {
+		return nil, err
+	}
+	c.applyAlignedAnswer(header, key)
+
+	return stream, nil
+}
+
+// askedPeriod returns the aligned heartbeat period this client asks for, ok
+// false for none.
+func (c *GrpcClient) askedPeriod() (time.Duration, bool) {
+	if c.alignedRequest == nil {
+		return 0, false
+	}
+	return c.alignedRequest()
+}
+
+// setAlignedPeriod records the period Signal confirmed on the current stream.
+func (c *GrpcClient) setAlignedPeriod(period time.Duration) {
+	c.alignedPeriod.Store(int64(period))
+}
+
+func (c *GrpcClient) getAlignedPeriod() time.Duration {
+	return time.Duration(c.alignedPeriod.Load())
+}
+
+// applyAlignedAnswer reads the aligned heartbeat answer from the registration
+// header. An aligned answer switches the TCP keepalive; no or an unreadable
+// answer, on a stream that asked, is a stock answer and the stream runs stock
+// on the connection it has.
+func (c *GrpcClient) applyAlignedAnswer(header metadata.MD, key string) {
+	if _, asked := c.askedPeriod(); !asked {
+		return
+	}
+	if period, ok := alignedAnswerPeriod(header); ok {
+		c.setAlignedPeriod(period)
+		c.tcpKeepAlive.SetAligned(period)
+		phase := alignedhb.Phase(messages.HashID(key), period)
+		log.Infof("aligned heartbeat on the Signal stream, period %s, phase %d ms", period, phase.Milliseconds())
+		return
+	}
+	log.Infof("Signal answered stock, the stream runs stock")
+}
+
+// alignedAnswerPeriod returns the clamped period of the aligned heartbeat
+// answer in a registration header, ok false when there is no readable one.
+func alignedAnswerPeriod(header metadata.MD) (time.Duration, bool) {
+	values := header.Get(alignedhb.MetadataKey)
+	if len(values) == 0 {
+		return 0, false
+	}
+	requested, err := alignedhb.ParseMetadataValue(values[0])
+	if err != nil {
+		log.Debugf("ignoring aligned heartbeat answer from Signal: %v", err)
+		return 0, false
+	}
+	return alignedhb.ClampPeriod(requested), true
+}
+
+// probeUntilRegistered sends a self-addressed heartbeat every
+// registrationProbeInterval until the returned stop function is called. The
+// server forwards it onto this client's stream, so a proxy that holds the
+// registration header until the first message releases it.
+func (c *GrpcClient) probeUntilRegistered(ctx context.Context) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(c.registrationProbeInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := c.sendReceiveProbe(ctx); err != nil && ctx.Err() == nil {
+					log.Debugf("failed to send signal registration probe: %v", err)
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func awaitRegistration(stream proto.SignalExchange_ConnectStreamClient, timeout time.Duration, cancel context.CancelFunc) (metadata.MD, error) {
+	// A timer rather than a context deadline: the stream context must outlive registration.
+	timer := time.AfterFunc(timeout, cancel)
+	header, err := stream.Header()
+	if !timer.Stop() {
+		return nil, fmt.Errorf("no registration header from the Signal server within %s", timeout)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -346,8 +545,7 @@ func (c *GrpcClient) connect(ctx context.Context, key string) (proto.SignalExcha
 	if len(registered) == 0 {
 		return nil, fmt.Errorf("didn't receive a registration header from the Signal server whille connecting to the streams")
 	}
-
-	return stream, nil
+	return header, nil
 }
 
 // Ready indicates whether the client is okay and Ready to be used
@@ -361,6 +559,13 @@ func (c *GrpcClient) Ready() bool {
 // recorder accordingly. It does not actively probe: the watchdog
 // (watchReceiveStream) owns probing the receive path and reconnecting.
 func (c *GrpcClient) IsHealthy() bool {
+	c.mux.Lock()
+	registered := c.status == StreamConnected
+	c.mux.Unlock()
+	if !registered {
+		return false
+	}
+
 	switch c.signalConn.GetState() {
 	case connectivity.TransientFailure:
 		return false
@@ -404,6 +609,7 @@ func (c *GrpcClient) WaitStreamConnected(ctx context.Context) {
 	}
 }
 
+// SetOnReconnectedListener replaces the listener without waiting for an in-flight callback.
 func (c *GrpcClient) SetOnReconnectedListener(fn func()) {
 	c.mux.Lock()
 	defer c.mux.Unlock()
@@ -439,9 +645,12 @@ func (c *GrpcClient) decryptMessage(msg *proto.EncryptedMessage) (*proto.Message
 	}
 
 	body := &proto.Body{}
-	err = encryption.DecryptMessage(remoteKey, c.key, msg.GetBody(), body)
+	err = c.sharedKeys.DecryptMessage(remoteKey, msg.GetBody(), body)
 	if err != nil {
 		return nil, err
+	}
+	if sender := body.GetSenderKey(); sender != nil && !bytes.Equal(sender, remoteKey[:]) {
+		return nil, fmt.Errorf("message from %s was sent by another peer, dropping it", remoteKey.String())
 	}
 
 	return &proto.Message{
@@ -459,7 +668,14 @@ func (c *GrpcClient) encryptMessage(msg *proto.Message) (*proto.EncryptedMessage
 		return nil, err
 	}
 
-	encryptedBody, err := encryption.EncryptMessage(remoteKey, c.key, msg.Body)
+	// Cloned so the caller's body is not mutated.
+	body := &proto.Body{}
+	if msg.GetBody() != nil {
+		body = gproto.Clone(msg.GetBody()).(*proto.Body)
+	}
+	body.SenderKey = c.publicKey[:]
+
+	encryptedBody, err := c.sharedKeys.EncryptMessage(remoteKey, body)
 	if err != nil {
 		return nil, err
 	}
@@ -486,6 +702,14 @@ func (c *GrpcClient) send(parentCtx context.Context, msg *proto.Message) error {
 	encryptedMessage, err := c.encryptMessage(msg)
 	if err != nil {
 		return err
+	}
+
+	authPairs, err := c.auth.metadataPairs(time.Now())
+	if err != nil {
+		return fmt.Errorf("auth credentials: %w", err)
+	}
+	if len(authPairs) > 0 {
+		parentCtx = metadata.AppendToOutgoingContext(parentCtx, authPairs...)
 	}
 
 	attemptTimeout := client.ConnectTimeout
@@ -530,8 +754,33 @@ func (c *GrpcClient) idleSinceReceive() time.Duration {
 // stopped calling Recv, so the stream looks silent while being healthy, and
 // reconnecting would not help, so the watchdog must treat it as alive.
 func (c *GrpcClient) receiveAlive() bool {
-	return c.idleSinceReceive() < receiveInactivityThreshold ||
+	return c.idleSinceReceive() < c.inactivityThreshold() ||
 		c.receiveHandoffBlocked.Load()
+}
+
+// staleReconnect returns the hbwatch stale action of a stream: cancel it,
+// unless the receive loop is parked on a busy decryption worker, which
+// stops it reading heartbeats while the stream is healthy (as in
+// receiveAlive).
+func (c *GrpcClient) staleReconnect(cancelStream context.CancelFunc) func() {
+	return func() {
+		if c.receiveHandoffBlocked.Load() {
+			log.Debugf("signal stream stale while the receive handoff is blocked, keeping it")
+			return
+		}
+		cancelStream()
+	}
+}
+
+// inactivityThreshold returns how long the receive stream may be silent
+// before the watchdog probes it: the receive timeout of the aligned period
+// on an aligned stream, so a heartbeat every period keeps it alive, and the
+// stock threshold otherwise.
+func (c *GrpcClient) inactivityThreshold() time.Duration {
+	if period := c.getAlignedPeriod(); period > 0 {
+		return alignedhb.ReceiveTimeout(period)
+	}
+	return receiveInactivityThreshold
 }
 
 // watchReceiveStream guards against a receive stream that is transport-alive but
@@ -611,6 +860,21 @@ func (c *GrpcClient) receive(stream proto.SignalExchange_ConnectStreamClient) er
 		c.markReceived()
 
 		if msg == nil {
+			continue
+		}
+
+		// A server heartbeat only proves the stream is alive. It is
+		// accepted only on this aligned stream, with an empty sender key
+		// and an empty body; any other message with the field is dropped
+		// before the decryption worker, so a forged one never counts.
+		if msg.GetServerHeartbeat() != nil {
+			if msg.GetKey() == "" && len(msg.GetBody()) == 0 {
+				if period := c.getAlignedPeriod(); period > 0 {
+					hbwatch.Seen(hbwatch.Signal, period)
+				}
+			} else {
+				log.Debugf("dropping signal server heartbeat with a sender key or body from [%s]", msg.GetKey())
+			}
 			continue
 		}
 

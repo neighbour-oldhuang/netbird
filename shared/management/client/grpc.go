@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -22,12 +24,15 @@ import (
 	"google.golang.org/grpc/connectivity"
 
 	nbgrpc "github.com/netbirdio/netbird/client/grpc"
+	"github.com/netbirdio/netbird/client/hbwatch"
 	"github.com/netbirdio/netbird/client/netevents"
 	"github.com/netbirdio/netbird/client/system"
 	"github.com/netbirdio/netbird/encryption"
+	"github.com/netbirdio/netbird/shared/alignedhb"
 	"github.com/netbirdio/netbird/shared/management/domain"
 	nbmgmtgrpc "github.com/netbirdio/netbird/shared/management/grpc"
 	"github.com/netbirdio/netbird/shared/management/proto"
+	"github.com/netbirdio/netbird/shared/relay/messages"
 	"github.com/netbirdio/netbird/util/wsproxy"
 )
 
@@ -49,6 +54,10 @@ func dialAddressFromContext(ctx context.Context) string {
 }
 
 const healthCheckTimeout = 5 * time.Second
+
+// stockCheckInterval is how long a Sync stream without aligned heartbeats may stay
+// silent. It is the ping interval of clients that do not ask for them.
+const stockCheckInterval = 30 * time.Second
 
 const (
 	// EnvMaxRecvMsgSize overrides the default gRPC max receive message size
@@ -72,6 +81,7 @@ type ConnStateNotifier interface {
 
 type GrpcClient struct {
 	key                   wgtypes.Key
+	authPub               ed25519.PublicKey
 	realClient            proto.ManagementServiceClient
 	ctx                   context.Context
 	conn                  *grpc.ClientConn
@@ -90,7 +100,23 @@ type GrpcClient struct {
 	// connection while the Sync stream keeps failing.
 	syncStreamMu  sync.RWMutex
 	syncStreamErr error
+
+	// alignedPeriod is the heartbeat period Management confirmed on the
+	// current Sync stream in nanoseconds, zero without an aligned answer.
+	alignedPeriod atomic.Int64
+	// lastReceived is when the Sync stream last opened or delivered a message, in
+	// Unix nanoseconds.
+	lastReceived atomic.Int64
+	// updateInProgress is set while the receive loop applies an update. It reads no
+	// heartbeats then, so a healthy stream looks silent.
+	updateInProgress atomic.Bool
+	// tcpKeepAlive follows the TCP keepalive of the connection to the answer.
+	tcpKeepAlive nbgrpc.TCPKeepAlive
 }
+
+// alignedRequest returns the aligned heartbeat period this client asks for. A
+// var so tests can turn the request on outside mobile builds.
+var alignedRequest = alignedhb.ClientPeriod
 
 type ExposeRequest struct {
 	NamePrefix string
@@ -135,6 +161,12 @@ func MaxRecvMsgSize() int {
 // Option configures optional GrpcClient behavior.
 type Option func(*GrpcClient)
 
+// WithAuthKey sends the peer's auth public key on login, so Management can issue Signal and
+// Relay tokens bound to it.
+func WithAuthKey(pub ed25519.PublicKey) Option {
+	return func(c *GrpcClient) { c.authPub = pub }
+}
+
 // WithNetEvents injects the OS network event handling.
 func WithNetEvents(events *netevents.Manager) Option {
 	return func(c *GrpcClient) { c.netMgr = events }
@@ -158,9 +190,13 @@ func NewClient(ctx context.Context, addr string, ourPrivateKey wgtypes.Key, tlsE
 		extraOpts = append(extraOpts, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxSize)))
 		log.Infof("management gRPC max receive message size set to %d bytes", maxSize)
 	}
+	var sweeper nbgrpc.Sweeper
 	if c.netMgr != nil {
-		extraOpts = append(extraOpts, nbgrpc.WithSweeper(c.netMgr))
+		sweeper = c.netMgr
 	}
+	extraOpts = append(extraOpts, nbgrpc.WithDialHooks(sweeper, &c.tcpKeepAlive))
+	// The debug dial override must follow the dial hooks: gRPC applies dial
+	// options in order, so the later context dialer wins.
 	if dialAddress := dialAddressFromContext(ctx); dialAddress != "" {
 		dialer := &net.Dialer{}
 		extraOpts = append(extraOpts, grpc.WithContextDialer(func(dialCtx context.Context, _ string) (net.Conn, error) {
@@ -178,7 +214,7 @@ func NewClient(ctx context.Context, addr string, ourPrivateKey wgtypes.Key, tlsE
 		return nil
 	}
 
-	err := backoff.Retry(operation, nbgrpc.Backoff(ctx))
+	err := nbgrpc.Retry(ctx, operation, nbgrpc.Backoff(ctx), nil)
 	if err != nil {
 		log.Errorf("failed creating connection to Management Service: %v", err)
 		return nil, err
@@ -227,9 +263,9 @@ func (c *GrpcClient) ready() bool {
 
 // Sync wraps the real client's Sync endpoint call and takes care of retries and encryption/decryption of messages
 // Blocking request. The result will be sent via msgHandler callback function
-func (c *GrpcClient) Sync(ctx context.Context, sysInfo *system.Info, msgHandler func(msg *proto.SyncResponse) error) error {
+func (c *GrpcClient) Sync(ctx context.Context, getInfo func(ctx context.Context) *system.Info, msgHandler func(msg *proto.SyncResponse) error) error {
 	return c.withMgmtStream(ctx, func(ctx context.Context, serverPubKey wgtypes.Key, backOff backoff.BackOff) error {
-		return c.handleSyncStream(ctx, serverPubKey, sysInfo, msgHandler, backOff)
+		return c.handleSyncStream(ctx, serverPubKey, getInfo, msgHandler, backOff)
 	})
 }
 
@@ -446,11 +482,11 @@ func (c *GrpcClient) sendJobResponse(
 	return nil
 }
 
-func (c *GrpcClient) handleSyncStream(ctx context.Context, serverPubKey wgtypes.Key, sysInfo *system.Info, msgHandler func(msg *proto.SyncResponse) error, backOff backoff.BackOff) error {
-	ctx, cancelStream := context.WithCancel(ctx)
+func (c *GrpcClient) handleSyncStream(ctx context.Context, serverPubKey wgtypes.Key, getInfo func(ctx context.Context) *system.Info, msgHandler func(msg *proto.SyncResponse) error, backOff backoff.BackOff) error {
+	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 
-	stream, err := c.connectToSyncStream(ctx, serverPubKey, sysInfo)
+	stream, err := c.connectToSyncStream(streamCtx, serverPubKey, getInfo(streamCtx))
 	if err != nil {
 		log.Debugf("failed to open Management Service stream: %s", err)
 		c.notifyDisconnected(err)
@@ -478,6 +514,19 @@ func (c *GrpcClient) handleSyncStream(ctx context.Context, serverPubKey wgtypes.
 	//     instead of a silent reconnection.
 	backOff.Reset()
 
+	c.markReceived()
+	if _, asked := alignedRequest(); asked {
+		go c.checkStockStream(streamCtx)
+	}
+
+	// A stale stream is cancelled and the retry loop reconnects.
+	unregisterStale := hbwatch.Register(hbwatch.Management, hbwatch.Registration{
+		Kind:  hbwatch.ActionReconnect,
+		Stale: c.staleReconnect(cancelStream),
+		Addr:  c.serverURL,
+	})
+	defer unregisterStale()
+
 	// blocking until error
 	err = c.receiveUpdatesEvents(stream, serverPubKey, msgHandler)
 	if err != nil {
@@ -499,6 +548,11 @@ func (c *GrpcClient) handleSyncStream(ctx context.Context, serverPubKey wgtypes.
 
 func (c *GrpcClient) connectToSyncStream(ctx context.Context, serverPubKey wgtypes.Key, sysInfo *system.Info) (proto.ManagementService_SyncClient, error) {
 	req := &proto.SyncRequest{Meta: infoToMetaData(sysInfo)}
+	if period, ok := alignedRequest(); ok {
+		req.AlignedHeartbeat = &proto.AlignedHeartbeatRequest{PeriodSeconds: alignedhb.PeriodSeconds(period)}
+	}
+	// A new stream starts unaligned until its own answer arrives.
+	c.setAlignedPeriod(0)
 
 	myPrivateKey := c.key
 	myPublicKey := myPrivateKey.PublicKey()
@@ -516,7 +570,107 @@ func (c *GrpcClient) connectToSyncStream(ctx context.Context, serverPubKey wgtyp
 	return sync, nil
 }
 
+// staleReconnect returns the hbwatch stale action of a stream: cancel it, unless the
+// receive loop is busy with an update.
+func (c *GrpcClient) staleReconnect(cancelStream context.CancelFunc) func() {
+	return func() {
+		if c.updateInProgress.Load() {
+			log.Debugf("management sync stream is stale while an update is applied, keeping it")
+			return
+		}
+		log.Warnf("management sync stream is stale, reconnecting")
+		cancelStream()
+	}
+}
+
+// checkStockStream sends a health request whenever the Sync stream was silent for
+// stockCheckInterval, until the server confirms the aligned heartbeat. A client that asks
+// for the heartbeat pings only every 70 s, too rare for a proxy with a 60 s idle timeout.
+func (c *GrpcClient) checkStockStream(ctx context.Context) {
+	timer := time.NewTimer(stockCheckInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+
+		if c.getAlignedPeriod() > 0 {
+			return
+		}
+
+		// A negative silence means the wall clock went back: check now.
+		silent := time.Since(time.Unix(0, c.lastReceived.Load()))
+		if silent >= 0 && silent < stockCheckInterval {
+			timer.Reset(stockCheckInterval - silent)
+			continue
+		}
+
+		timer.Reset(stockCheckInterval)
+		c.sendStockCheck(ctx)
+	}
+}
+
+// sendStockCheck sends one health request. A failure is only logged: the gRPC ping finds
+// a dead connection, and a reconnect would add load to a slow server.
+func (c *GrpcClient) sendStockCheck(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, healthCheckTimeout)
+	defer cancel()
+	if _, err := c.realClient.IsHealthy(ctx, &proto.Empty{}); err != nil {
+		log.Debugf("failed to send a health request on a silent management connection: %v", err)
+	}
+}
+
+func (c *GrpcClient) markReceived() {
+	c.lastReceived.Store(time.Now().UnixNano())
+}
+
+func (c *GrpcClient) setAlignedPeriod(period time.Duration) {
+	c.alignedPeriod.Store(int64(period))
+}
+
+func (c *GrpcClient) getAlignedPeriod() time.Duration {
+	return time.Duration(c.alignedPeriod.Load())
+}
+
+// applyAlignedAnswer reads the aligned heartbeat answer of the first
+// response on a Sync stream that carries a peer config. An aligned answer
+// switches the TCP keepalive; a peer config without one is a stock answer and
+// the stream runs stock on the connection it has. decided is false for a
+// response without either, so the next one is read.
+func (c *GrpcClient) applyAlignedAnswer(resp *proto.SyncResponse) (decided bool) {
+	cfg := alignedConfig(resp)
+	if cfg == nil && resp.GetPeerConfig() == nil && resp.GetNetworkMap().GetPeerConfig() == nil {
+		return false
+	}
+	if cfg.GetEnabled() && cfg.GetPeriodSeconds() > 0 {
+		period := alignedhb.ClampPeriod(time.Duration(cfg.GetPeriodSeconds()) * time.Second)
+		c.setAlignedPeriod(period)
+		hbwatch.Confirm(hbwatch.Management, period)
+		c.tcpKeepAlive.SetAligned(period)
+		phase := alignedhb.Phase(messages.HashID(c.key.PublicKey().String()), period)
+		log.Infof("aligned heartbeat on the Management stream, period %s, phase %d ms", period, phase.Milliseconds())
+		return true
+	}
+	c.setAlignedPeriod(0)
+	if _, asked := alignedRequest(); asked {
+		log.Infof("Management answered stock, the stream runs stock")
+	}
+	return true
+}
+
+// alignedConfig returns the aligned heartbeat config of resp, in the peer
+// config or in the network map peer config, or nil when resp has neither.
+func alignedConfig(resp *proto.SyncResponse) *proto.AlignedHeartbeatConfig {
+	if cfg := resp.GetPeerConfig().GetAlignedHeartbeat(); cfg != nil {
+		return cfg
+	}
+	return resp.GetNetworkMap().GetPeerConfig().GetAlignedHeartbeat()
+}
+
 func (c *GrpcClient) receiveUpdatesEvents(stream proto.ManagementService_SyncClient, serverPubKey wgtypes.Key, msgHandler func(msg *proto.SyncResponse) error) error {
+	first := true
 	for {
 		update, err := stream.Recv()
 		if err == io.EOF {
@@ -528,6 +682,8 @@ func (c *GrpcClient) receiveUpdatesEvents(stream proto.ManagementService_SyncCli
 			return err
 		}
 
+		c.markReceived()
+
 		log.Debugf("got an update message from Management Service")
 		decryptedResp := &proto.SyncResponse{}
 		err = encryption.DecryptMessage(serverPubKey, c.key, update.Body, decryptedResp)
@@ -536,7 +692,23 @@ func (c *GrpcClient) receiveUpdatesEvents(stream proto.ManagementService_SyncCli
 			return err
 		}
 
-		if err := msgHandler(decryptedResp); err != nil {
+		// A heartbeat only proves the stream is alive: it never reaches
+		// the network map handler.
+		if decryptedResp.GetHeartbeat() != nil {
+			if period := c.getAlignedPeriod(); period > 0 {
+				hbwatch.Seen(hbwatch.Management, period)
+			}
+			continue
+		}
+
+		if first && c.applyAlignedAnswer(decryptedResp) {
+			first = false
+		}
+
+		c.updateInProgress.Store(true)
+		err = msgHandler(decryptedResp)
+		c.updateInProgress.Store(false)
+		if err != nil {
 			log.Errorf("failed handling an update message received from Management Service: %v", err.Error())
 		}
 	}
@@ -606,7 +778,7 @@ func (c *GrpcClient) IsHealthy() bool {
 
 func (c *GrpcClient) login(req *proto.LoginRequest) (*proto.LoginResponse, error) {
 	if !c.ready() {
-		return nil, errors.New(errMsgNoMgmtConnection)
+		return nil, gstatus.Error(codes.Unavailable, errMsgNoMgmtConnection)
 	}
 
 	serverKey, err := c.getServerPublicKey()
@@ -643,7 +815,13 @@ func (c *GrpcClient) login(req *proto.LoginRequest) (*proto.LoginResponse, error
 
 	err = backoff.Retry(operation, nbgrpc.Backoff(c.ctx))
 	if err != nil {
-		log.Errorf("failed to login to Management Service: %v", err)
+		// PermissionDenied is how management asks an unknown peer to register,
+		// which the caller does next, so it is not an error worth reporting.
+		if s, ok := gstatus.FromError(err); ok && s.Code() == codes.PermissionDenied {
+			log.Debugf("login to Management Service refused: %v", err)
+		} else {
+			log.Errorf("failed to login to Management Service: %v", err)
+		}
 		return nil, err
 	}
 
@@ -662,8 +840,9 @@ func (c *GrpcClient) login(req *proto.LoginRequest) (*proto.LoginResponse, error
 // This method will also collect system info and send it with the request (e.g. hostname, os, etc)
 func (c *GrpcClient) Register(setupKey string, jwtToken string, sysInfo *system.Info, pubSSHKey []byte, dnsLabels domain.List) (*proto.LoginResponse, error) {
 	keys := &proto.PeerKeys{
-		SshPubKey: pubSSHKey,
-		WgPubKey:  []byte(c.key.PublicKey().String()),
+		SshPubKey:  pubSSHKey,
+		WgPubKey:   []byte(c.key.PublicKey().String()),
+		AuthPubKey: c.authPub,
 	}
 	return c.login(&proto.LoginRequest{SetupKey: setupKey, Meta: infoToMetaData(sysInfo), JwtToken: jwtToken, PeerKeys: keys, DnsLabels: dnsLabels.ToPunycodeList()})
 }
@@ -671,8 +850,9 @@ func (c *GrpcClient) Register(setupKey string, jwtToken string, sysInfo *system.
 // Login attempts login to Management Server. Takes care of encrypting and decrypting messages.
 func (c *GrpcClient) Login(sysInfo *system.Info, pubSSHKey []byte, dnsLabels domain.List) (*proto.LoginResponse, error) {
 	keys := &proto.PeerKeys{
-		SshPubKey: pubSSHKey,
-		WgPubKey:  []byte(c.key.PublicKey().String()),
+		SshPubKey:  pubSSHKey,
+		WgPubKey:   []byte(c.key.PublicKey().String()),
+		AuthPubKey: c.authPub,
 	}
 	return c.login(&proto.LoginRequest{Meta: infoToMetaData(sysInfo), PeerKeys: keys, DnsLabels: dnsLabels.ToPunycodeList()})
 }
@@ -760,9 +940,13 @@ func (c *GrpcClient) GetDeviceAuthorizationFlow() (*proto.DeviceAuthorizationFlo
 	return flowInfoResp, nil
 }
 
-// GetPKCEAuthorizationFlow returns a pkce authorization flow information.
+// GetPKCEAuthorizationFlow returns the PKCE authorization flow information.
 // It also takes care of encrypting and decrypting messages.
-func (c *GrpcClient) GetPKCEAuthorizationFlow() (*proto.PKCEAuthorizationFlow, error) {
+//
+// sessionExtend tells the server the flow will renew an existing peer's session
+// rather than log one in, so it can rule out a configuration that would let the
+// IdP answer from an unrelated account. See PKCEAuthorizationFlowRequest.
+func (c *GrpcClient) GetPKCEAuthorizationFlow(sessionExtend bool) (*proto.PKCEAuthorizationFlow, error) {
 	if !c.ready() {
 		return nil, fmt.Errorf("no connection to management in order to get pkce authorization flow")
 	}
@@ -775,7 +959,7 @@ func (c *GrpcClient) GetPKCEAuthorizationFlow() (*proto.PKCEAuthorizationFlow, e
 	mgmCtx, cancel := context.WithTimeout(c.ctx, time.Second*2)
 	defer cancel()
 
-	message := &proto.PKCEAuthorizationFlowRequest{}
+	message := &proto.PKCEAuthorizationFlowRequest{SessionExtend: sessionExtend}
 	encryptedMSG, err := encryption.EncryptMessage(*serverKey, c.key, message)
 	if err != nil {
 		return nil, err
@@ -1036,6 +1220,19 @@ func infoToMetaData(info *system.Info) *proto.PeerSystemMeta {
 		})
 	}
 
+	proofs := make([]*proto.CertificateProof, 0, len(info.CertificateProofs))
+	for _, p := range info.CertificateProofs {
+		proofs = append(proofs, &proto.CertificateProof{
+			Nonce:     p.Nonce,
+			Chain:     p.Chain,
+			SigAlg:    p.SigAlg,
+			Signature: p.Signature,
+		})
+	}
+	if len(proofs) > 0 {
+		log.Debugf("peer meta carries %d certificate posture proofs", len(proofs))
+	}
+
 	return &proto.PeerSystemMeta{
 		Hostname:         info.Hostname,
 		GoOS:             info.GoOS,
@@ -1051,17 +1248,20 @@ func infoToMetaData(info *system.Info) *proto.PeerSystemMeta {
 		SysSerialNumber:  info.SystemSerialNumber,
 		SysManufacturer:  info.SystemManufacturer,
 		SysProductName:   info.SystemProductName,
+		SysHardwareUUID:  info.SystemHardwareUUID,
 		Environment: &proto.Environment{
 			Cloud:    info.Environment.Cloud,
 			Platform: info.Environment.Platform,
 		},
-		Files: files,
+		Files:             files,
+		CertificateProofs: proofs,
 
 		Flags: &proto.Flags{
 			RosenpassEnabled:    info.RosenpassEnabled,
 			RosenpassPermissive: info.RosenpassPermissive,
 			ServerSSHAllowed:    info.ServerSSHAllowed,
 			RemoteJobsAllowed:   info.RemoteJobsAllowed,
+			ServerVNCAllowed:    info.ServerVNCAllowed,
 
 			DisableClientRoutes: info.DisableClientRoutes,
 			DisableServerRoutes: info.DisableServerRoutes,
@@ -1070,6 +1270,11 @@ func infoToMetaData(info *system.Info) *proto.PeerSystemMeta {
 			BlockLANAccess:      info.BlockLANAccess,
 			BlockInbound:        info.BlockInbound,
 			DisableIPv6:         info.DisableIPv6,
+
+			DisableSSHAuth: info.DisableSSHAuth,
+
+			PqMlkemEnabled: info.PQMLKEMEnabled,
+			PqMlkemStrict:  info.PQMLKEMStrict,
 		},
 
 		Capabilities: peerCapabilities(*info),
@@ -1082,9 +1287,13 @@ func infoToMetaData(info *system.Info) *proto.PeerSystemMeta {
 func peerCapabilities(info system.Info) []proto.PeerCapability {
 	caps := []proto.PeerCapability{
 		proto.PeerCapability_PeerCapabilitySourcePrefixes,
+		proto.PeerCapability_PeerCapabilityPQMLKEM,
 	}
 	if !info.DisableIPv6 {
 		caps = append(caps, proto.PeerCapability_PeerCapabilityIPv6Overlay)
+	}
+	if _, ok := alignedRequest(); ok {
+		caps = append(caps, proto.PeerCapability_PeerCapabilityAlignedHeartbeat)
 	}
 	return caps
 }

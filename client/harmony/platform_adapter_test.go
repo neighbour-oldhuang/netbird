@@ -59,8 +59,7 @@ func TestHarmonyPlatformAdapterDesiredConfigAndRollback(t *testing.T) {
 	if err := a.setInterfacesJSON(`{"interfaces":[{"name":"wlan0","mtu":1500,"up":true,"addresses":["192.0.2.10/24"]}]}`); err != nil {
 		t.Fatal(err)
 	}
-	a.SetInterfaceIP("100.64.0.10/16")
-	a.SetInterfaceIPv6("2001:db8:1::10/64")
+	a.SetInterfaceIP("100.64.0.10/16", "2001:db8:1::10/64")
 	a.SetMTU(1280)
 	a.OnNetworkChanged("192.168.0.0/16,10.0.0.0/8,10.0.0.0/8")
 
@@ -128,7 +127,7 @@ func TestHarmonyPlatformAdapterConcurrentSnapshots(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			a.SetInterfaceIP("100.64.0.10/16")
+			a.SetInterfaceIP("100.64.0.10/16", "")
 			a.OnNetworkChanged("10.0.0.0/8")
 		}()
 		go func() {
@@ -155,7 +154,7 @@ func TestHarmonyPlatformAdapterSelfTest(t *testing.T) {
 
 func TestHarmonyPlatformAdapterLateFDProvide(t *testing.T) {
 	a := newHarmonyPlatformAdapter()
-	a.SetInterfaceIP("100.64.0.10/16")
+	a.SetInterfaceIP("100.64.0.10/16", "")
 	a.SetMTU(1280)
 	a.SetDNSAddress("100.64.0.53")
 
@@ -252,7 +251,7 @@ func waitForPreparationState(t *testing.T, adapter *harmonyPlatformAdapter, want
 func TestHarmonyPlatformAdapterGenerationSafeReconfiguration(t *testing.T) {
 	a := newHarmonyPlatformAdapter()
 	a.reconfigurationDebounce = 0
-	a.SetInterfaceIP("100.64.0.10/16")
+	a.SetInterfaceIP("100.64.0.10/16", "")
 	a.SetMTU(1280)
 
 	firstResult := make(chan harmonyTunFDResult, 1)
@@ -358,7 +357,7 @@ func TestHarmonyPlatformAdapterGenerationSafeReconfiguration(t *testing.T) {
 func TestHarmonyPlatformAdapterDebounceCoalescesConfigChanges(t *testing.T) {
 	a := newHarmonyPlatformAdapter()
 	a.reconfigurationDebounce = time.Hour
-	a.SetInterfaceIP("100.64.0.10/16")
+	a.SetInterfaceIP("100.64.0.10/16", "")
 	a.SetMTU(1280)
 
 	resultCh := make(chan harmonyTunFDResult, 1)
@@ -399,7 +398,7 @@ func TestHarmonyPlatformAdapterDebounceCoalescesConfigChanges(t *testing.T) {
 
 func TestHarmonyPlatformAdapterDebugRequestReconfiguration(t *testing.T) {
 	a := newHarmonyPlatformAdapter()
-	a.SetInterfaceIP("100.64.0.10/16")
+	a.SetInterfaceIP("100.64.0.10/16", "")
 	a.SetMTU(1280)
 
 	resultCh := make(chan harmonyTunFDResult, 1)

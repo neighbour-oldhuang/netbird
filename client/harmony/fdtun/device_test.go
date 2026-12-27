@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/tun"
+	"github.com/netbirdio/wireguard-go/tun"
 )
 
 func newPipeDevice(t *testing.T) (*Device, net.Conn) {

@@ -9,11 +9,10 @@ import (
 
 type harmonyTestPlatformAdapter struct{}
 
-func (harmonyTestPlatformAdapter) IFaces() (string, error) { return "", nil }
-func (harmonyTestPlatformAdapter) OnNetworkChanged(string) {}
-func (harmonyTestPlatformAdapter) SetInterfaceIP(string)   {}
-func (harmonyTestPlatformAdapter) SetInterfaceIPv6(string) {}
-func (harmonyTestPlatformAdapter) ApplyDns(string)         {}
+func (harmonyTestPlatformAdapter) IFaces() (string, error)       { return "", nil }
+func (harmonyTestPlatformAdapter) OnNetworkChanged(string)       {}
+func (harmonyTestPlatformAdapter) SetInterfaceIP(string, string) {}
+func (harmonyTestPlatformAdapter) ApplyDns(string)               {}
 
 type harmonyTestTunFDProvider struct{}
 
@@ -47,8 +46,7 @@ func TestNewHarmonyMobileDependencyRejectsMissingRequirements(t *testing.T) {
 			var discover interface{ IFaces() (string, error) }
 			var listener interface {
 				OnNetworkChanged(string)
-				SetInterfaceIP(string)
-				SetInterfaceIPv6(string)
+				SetInterfaceIP(string, string)
 			}
 			var dnsManager interface{ ApplyDns(string) }
 			if tt.discover {

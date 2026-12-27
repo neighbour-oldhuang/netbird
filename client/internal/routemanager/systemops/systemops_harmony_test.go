@@ -13,8 +13,7 @@ import (
 type routeListener struct{ updates []string }
 
 func (l *routeListener) OnNetworkChanged(routes string) { l.updates = append(l.updates, routes) }
-func (*routeListener) SetInterfaceIP(string)            {}
-func (*routeListener) SetInterfaceIPv6(string)          {}
+func (*routeListener) SetInterfaceIP(string, string)    {}
 
 func TestHarmonySysOpsOnlyPublishesRoutePrefixes(t *testing.T) {
 	listener := &routeListener{}

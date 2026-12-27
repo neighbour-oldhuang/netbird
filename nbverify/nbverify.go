@@ -5,14 +5,14 @@ import "C"
 
 import (
 	"fmt"
-	"sync"
 	"net/netip"
+	"sync"
 
-	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/tun/netstack"
-	"golang.org/x/crypto/curve25519"
 	"crypto/rand"
+	"github.com/netbirdio/wireguard-go/conn"
+	"github.com/netbirdio/wireguard-go/device"
+	"github.com/netbirdio/wireguard-go/tun/netstack"
+	"golang.org/x/crypto/curve25519"
 )
 
 // NbSelfTest 触发真实的 netbird/wireguard 依赖 + 多 goroutine + crypto,

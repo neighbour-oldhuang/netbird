@@ -225,9 +225,21 @@ func readOrCreateHarmonyPrivateConfig(configPath string, credential *harmonyCred
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return nil, errors.New("HarmonyOS private config must be a regular file")
 		}
-		cfg, err := profilemanager.ReadConfig(configPath)
+		cfg, err := profilemanager.GetExistingConfig(configPath)
 		if err != nil {
 			return nil, errors.New("failed to load HarmonyOS private config")
+		}
+		// Reads no longer mint identity material. Configs written before the peer
+		// auth key existed get one here and are persisted, so Signal and Relay can
+		// use Management-signed peer tokens without re-registering the peer.
+		generated, err := cfg.EnsureIdentity()
+		if err != nil {
+			return nil, errors.New("failed to provision HarmonyOS peer identity")
+		}
+		if generated {
+			if err := profilemanager.WriteOutConfig(configPath, cfg); err != nil {
+				return nil, errors.New("failed to persist HarmonyOS private config")
+			}
 		}
 		return useHarmonyComponentNetworkMap(cfg), nil
 	}

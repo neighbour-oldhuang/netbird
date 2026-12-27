@@ -10,7 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"golang.zx2c4.com/wireguard/tun"
+	"github.com/netbirdio/wireguard-go/tun"
 )
 
 const defaultName = "nb-harmony-fd"
